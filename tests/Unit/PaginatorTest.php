@@ -115,4 +115,27 @@ class PaginatorTest extends TestCase
 
         iterator_to_array($this->connection()->paginate(Invoice::all()));
     }
+
+    public function test_it_resumes_from_a_saved_page_url(): void
+    {
+        Http::fake([
+            'provetcloud.com/test/oauth2/token/' => Http::response(['access_token' => 'tok']),
+            'provetcloud.com/test/api/0.1/invoice/?page=3' => Http::response([
+                'count' => 5,
+                'num_pages' => 3,
+                'next' => null,
+                'previous' => 'https://provetcloud.com/test/api/0.1/invoice/?page=2',
+                'results' => [['id' => 5]],
+            ]),
+        ]);
+
+        $ids = [];
+
+        foreach ($this->connection()->paginate(Invoice::all())->startingAt('https://provetcloud.com/test/api/0.1/invoice/?page=3') as $invoice) {
+            $ids[] = $invoice->id;
+        }
+
+        $this->assertSame([5], $ids);
+        Http::assertNotSent(fn ($request) => $request->url() === 'https://provetcloud.com/test/api/0.1/invoice/');
+    }
 }

@@ -22,10 +22,24 @@ final class Paginator implements IteratorAggregate
     /** @var (callable(Page): void)|null */
     private $onPageEnd = null;
 
+    private ?string $startUrl = null;
+
     public function __construct(
         private readonly Connection $connection,
         private readonly Path $path,
     ) {}
+
+    /**
+     * Resume a previous walk from a page URL saved earlier (typically a
+     * Page's `next` link captured in onPageEnd()), instead of starting from
+     * the path's first page.
+     */
+    public function startingAt(?string $url): static
+    {
+        $this->startUrl = $url !== '' ? $url : null;
+
+        return $this;
+    }
 
     /**
      * Run a callback after every page finishes, e.g. to persist progress
@@ -63,7 +77,7 @@ final class Paginator implements IteratorAggregate
      */
     public function pages(): Generator
     {
-        $url = null;
+        $url = $this->startUrl;
         $previousNext = null;
 
         while (true) {

@@ -123,3 +123,56 @@ Provet::paginate(Invoice::all())
         // return false to stop early
     });
 ```
+
+To resume a walk that stopped (e.g. a failed sync), save the page's `next` link in `onPageEnd()` and pass it back with `startingAt()`:
+
+```php
+Provet::paginate(Invoice::all($query))
+    ->startingAt($savedNextUrl) // null starts from the first page
+    ->onPageEnd(fn ($page) => $state->update(['next' => $page->next]))
+    ->each(fn ($invoice) => $this->store($invoice));
+```
+
+### Counting records
+
+`count()` returns a list endpoint's total without fetching the records (it requests a single-item page):
+
+```php
+$total = Provet::connection('5200')->count(Invoice::all((new Query)->param('status', 3)));
+```
+
+### Filters, dates and raw parameters
+
+```php
+$query = (new Query)
+    ->modifiedSince(now('Europe/Madrid')->subDay()) // modified__gte
+    ->createdSince('2026-01-01 00:00:00')         // created__gte
+    ->where('invoice_number', Operator::NOT_NULL, true)
+    ->where('id', Operator::IN, [10, 11, 12])
+    ->param('client', 42)                         // plain `client=42`, no operator
+    ->orderBy('id');
+```
+
+Dates (`DateTimeInterface`) are sent as wall-clock time (`Y-m-d H:i:s`) without an offset, so convert them to the tenant's timezone first.
+
+### Response cache
+
+With `use_cache` enabled, successful GET responses (including `getUrl()` and pagination pages) are cached for `cache_ttl` seconds. Override it per call:
+
+```php
+// Always fresh data, e.g. for data warehouse syncs
+Provet::connection('5200')->withoutCache()->get(Invoice::get(1));
+
+// Cache on a connection that has it disabled
+Provet::connection('5200')->withCache(600)->get(VatGroup::all());
+```
+
+Access tokens are cached for `token_ttl` seconds, or less when the token response's `expires_in` is shorter.
+
+### Logging
+
+Set `log_channel` on a connection (or `PROVET_LOG_CHANNEL`) to log retries (warning), failed requests (error; 404s as info) and authentication failures. Override it per call with `logTo()`:
+
+```php
+Provet::connection('5200')->logTo('provet-sync')->get(Client::get(42));
+```

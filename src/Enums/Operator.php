@@ -24,4 +24,5 @@ enum Operator: string
     case RANGE = 'range';
     case NOT_IN_RANGE = 'not_in_range';
     case IS_NULL = 'is_null';
+    case NOT_NULL = 'not_null';
 }

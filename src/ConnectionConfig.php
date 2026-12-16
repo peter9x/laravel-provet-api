@@ -24,6 +24,7 @@ final class ConnectionConfig
         public readonly int $retries = 5,
         public readonly int $retryDelayMin = 1,
         public readonly int $retryDelayMax = 5,
+        public readonly ?string $logChannel = null,
     ) {}
 
     /**
@@ -44,6 +45,7 @@ final class ConnectionConfig
             retries: (int) ($config['retries'] ?? 5),
             retryDelayMin: (int) ($config['retry_delay_min'] ?? 1),
             retryDelayMax: (int) ($config['retry_delay_max'] ?? 5),
+            logChannel: isset($config['log_channel']) && $config['log_channel'] !== '' ? (string) $config['log_channel'] : null,
         );
     }
 

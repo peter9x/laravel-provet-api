@@ -62,6 +62,8 @@ return [
             'retries' => env('PROVET_RETRIES', 5),
             'retry_delay_min' => env('PROVET_RETRY_DELAY_MIN', 1),
             'retry_delay_max' => env('PROVET_RETRY_DELAY_MAX', 5),
+            // Log channel for retries and failed requests; null disables logging.
+            'log_channel' => env('PROVET_LOG_CHANNEL'),
         ],
     ],
 

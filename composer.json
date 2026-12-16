@@ -18,8 +18,7 @@
         "illuminate/support": "^10.0|^11.0|^12.0|^13.0",
         "illuminate/http": "^10.0|^11.0|^12.0|^13.0",
         "illuminate/cache": "^10.0|^11.0|^12.0|^13.0",
-        "league/oauth2-client": "^2",
-        "guzzlehttp/guzzle": "7.x",
+        "guzzlehttp/guzzle": "^7.0",
         "ext-json": "*",
         "ext-fileinfo": "*",
         "ext-curl": "*"
@@ -32,7 +31,7 @@
         "spatie/laravel-health": "^1.40"
     },
     "suggest": {
-        "spatie/laravel-health": "Allows monitoring Business Central connections via the Mupy\\BusinessCentral\\HealthChecks\\BusinessCentralCheck health check (spatie/laravel-health)."
+        "spatie/laravel-health": "Allows monitoring Provet connections via the Mupy\\ProvetApi\\HealthChecks\\ProvetApiCheck health check (spatie/laravel-health)."
     },
     "config": {
         "allow-plugins": {

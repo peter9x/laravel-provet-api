@@ -8,6 +8,7 @@ use Illuminate\Http\Client\ConnectionException as HttpConnectionException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
 use Mupy\ProvetApi\Exceptions\ProvetAuthenticationException;
 use Mupy\ProvetApi\Exceptions\ProvetRequestException;
@@ -19,29 +20,94 @@ use Mupy\ProvetApi\Paths\Path;
  */
 final class Connection
 {
+    /**
+     * Seconds subtracted from the token's `expires_in`, so a cached token is
+     * never sent right as it expires.
+     */
+    private const TOKEN_EXPIRY_MARGIN = 60;
+
+    private bool $useCache;
+
+    private int $cacheTtl;
+
+    private ?string $logChannel;
+
     public function __construct(
         private readonly ConnectionConfig $config,
-    ) {}
-
-    public function get(Path $path): object
-    {
-        if (! $this->config->useCache) {
-            return $this->send('GET', $path)->object();
-        }
-
-        return Cache::remember(
-            $this->responseCacheKey($path),
-            $this->config->cacheTtl,
-            fn (): object => $this->send('GET', $path)->object(),
-        );
+    ) {
+        $this->useCache = $config->useCache;
+        $this->cacheTtl = $config->cacheTtl;
+        $this->logChannel = $config->logChannel;
     }
 
     /**
-     * Fetch an already-resolved absolute URL directly, e.g. a pagination `next` link.
+     * A copy of this connection that always hits the API, ignoring the
+     * response cache (e.g. for data syncs that must never read stale data).
+     */
+    public function withoutCache(): self
+    {
+        $clone = clone $this;
+        $clone->useCache = false;
+
+        return $clone;
+    }
+
+    /**
+     * A copy of this connection that caches successful GET responses, even
+     * when the connection's config disables the response cache.
+     */
+    public function withCache(?int $ttl = null): self
+    {
+        $clone = clone $this;
+        $clone->useCache = true;
+        $clone->cacheTtl = $ttl ?? $this->cacheTtl;
+
+        return $clone;
+    }
+
+    /**
+     * A copy of this connection that logs retries and failed requests to the
+     * given channel; null disables logging.
+     */
+    public function logTo(?string $channel): self
+    {
+        $clone = clone $this;
+        $clone->logChannel = $channel;
+
+        return $clone;
+    }
+
+    public function config(): ConnectionConfig
+    {
+        return $this->config;
+    }
+
+    public function get(Path $path): object
+    {
+        return $this->cachedGet($this->urlFor($path));
+    }
+
+    /**
+     * Fetch an already-resolved absolute URL directly, e.g. a pagination `next`
+     * link or a hyperlinked resource (`invoice.client`, `invoice.invoice_row[]`).
      */
     public function getUrl(string $url): object
     {
-        return $this->send('GET', $url)->object();
+        return $this->cachedGet($url);
+    }
+
+    /**
+     * Total number of records a list endpoint matches, without fetching them:
+     * requests a single-item page and reads its `count`.
+     */
+    public function count(Path $path): int
+    {
+        $result = $this->get(new Path([
+            'endpoint' => $path->getEndPoint(),
+            'query' => array_merge($path->getQuery(), ['page' => 1, 'page_size' => 1]),
+        ]));
+
+        return (int) ($result->count ?? count($result->results ?? []));
     }
 
     public function post(Path $path, array $data = []): object
@@ -71,6 +137,8 @@ final class Connection
 
     /**
      * The current bearer token, fetching (and caching) a new one if needed.
+     * It is cached for the configured `token_ttl`, or for less when the API
+     * reports an earlier `expires_in`.
      */
     public function token(bool $fresh = false): string
     {
@@ -78,14 +146,29 @@ final class Connection
             Cache::forget($this->tokenCacheKey());
         }
 
-        return Cache::remember(
-            $this->tokenCacheKey(),
-            $this->config->tokenTtl,
-            fn (): string => $this->requestToken(),
-        );
+        $cached = Cache::get($this->tokenCacheKey());
+
+        if (is_string($cached) && $cached !== '') {
+            return $cached;
+        }
+
+        [$token, $expiresIn] = $this->requestToken();
+
+        $ttl = $this->config->tokenTtl;
+
+        if ($expiresIn !== null) {
+            $ttl = min($ttl, max($expiresIn - self::TOKEN_EXPIRY_MARGIN, 1));
+        }
+
+        Cache::put($this->tokenCacheKey(), $token, $ttl);
+
+        return $token;
     }
 
-    private function requestToken(): string
+    /**
+     * @return array{0: string, 1: int|null} The access token and its `expires_in`, in seconds.
+     */
+    private function requestToken(): array
     {
         $response = Http::asForm()
             ->timeout($this->config->timeout)
@@ -96,6 +179,11 @@ final class Connection
             ]);
 
         if ($response->failed()) {
+            $this->log('error', 'Provet authentication failed', [
+                'connection' => $this->config->name,
+                'status' => $response->status(),
+            ]);
+
             throw ProvetAuthenticationException::fromResponse($response, $this->config->name);
         }
 
@@ -105,7 +193,22 @@ final class Connection
             throw ProvetAuthenticationException::invalidTokenResponse($this->config->name);
         }
 
-        return $token;
+        $expiresIn = $response->json('expires_in');
+
+        return [$token, is_numeric($expiresIn) ? (int) $expiresIn : null];
+    }
+
+    private function cachedGet(string $url): object
+    {
+        if (! $this->useCache) {
+            return $this->send('GET', $url)->object();
+        }
+
+        return Cache::remember(
+            $this->responseCacheKey($url),
+            $this->cacheTtl,
+            fn (): object => $this->send('GET', $url)->object(),
+        );
     }
 
     private function send(string $method, Path|string $target, array $options = []): Response
@@ -118,7 +221,8 @@ final class Connection
                 $response = Http::withToken($this->token())
                     ->timeout($this->config->timeout)
                     ->send($method, $url, $options);
-            } catch (HttpConnectionException) {
+            } catch (HttpConnectionException $exception) {
+                $this->logRetry($method, $url, $attempt, $exception->getMessage());
                 $this->sleep();
 
                 continue;
@@ -129,6 +233,7 @@ final class Connection
             }
 
             if ($response->status() === 401) {
+                $this->logRetry($method, $url, $attempt, 'HTTP 401');
                 $this->token(fresh: true);
                 $this->sleep();
 
@@ -136,12 +241,14 @@ final class Connection
             }
 
             if ($response->status() === 429) {
+                $this->logRetry($method, $url, $attempt, 'HTTP 429');
                 $this->sleep($response->header('Retry-After'));
 
                 continue;
             }
 
             if ($response->status() >= 500) {
+                $this->logRetry($method, $url, $attempt, "HTTP {$response->status()}");
                 $this->sleep();
 
                 continue;
@@ -150,7 +257,39 @@ final class Connection
             break;
         }
 
-        throw ProvetRequestException::fromResponse($response, $method, $url);
+        $exception = ProvetRequestException::fromResponse($response, $method, $url);
+
+        $this->log($exception->status === 404 ? 'info' : 'error', $exception->getMessage(), [
+            'connection' => $this->config->name,
+            'status' => $exception->status,
+            'method' => $method,
+            'url' => $url,
+        ]);
+
+        throw $exception;
+    }
+
+    private function logRetry(string $method, string $url, int $attempt, string $reason): void
+    {
+        $this->log('warning', "Provet API request failed ({$reason}), retrying", [
+            'connection' => $this->config->name,
+            'method' => $method,
+            'url' => $url,
+            'attempt' => $attempt,
+            'retries' => $this->config->retries,
+        ]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $context
+     */
+    private function log(string $level, string $message, array $context = []): void
+    {
+        if ($this->logChannel === null) {
+            return;
+        }
+
+        Log::channel($this->logChannel)->log($level, $message, $context);
     }
 
     private function urlFor(Path|string $target): string
@@ -176,8 +315,8 @@ final class Connection
         return "mupy:provet-api:token:{$this->config->name}";
     }
 
-    private function responseCacheKey(Path $path): string
+    private function responseCacheKey(string $url): string
     {
-        return 'mupy:provet-api:response:'.$this->config->name.':'.sha1((string) $path);
+        return 'mupy:provet-api:response:'.$this->config->name.':'.sha1($url);
     }
 }

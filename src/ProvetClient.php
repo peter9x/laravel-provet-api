@@ -64,6 +64,16 @@ final class ProvetClient
         return $this->connection()->paginate($path);
     }
 
+    public function count(Path $path): int
+    {
+        return $this->connection()->count($path);
+    }
+
+    public function getUrl(string $url): object
+    {
+        return $this->connection()->getUrl($url);
+    }
+
     private function resolve(string $name): Connection
     {
         if (! isset($this->config['connections'][$name])) {

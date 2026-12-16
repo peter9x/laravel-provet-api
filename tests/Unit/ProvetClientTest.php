@@ -55,4 +55,17 @@ class ProvetClientTest extends TestCase
 
         $this->assertSame(1, $result->id);
     }
+
+    public function test_count_and_get_url_use_the_default_connection(): void
+    {
+        Http::fake([
+            'provetcloud.com/5200/oauth2/token/' => Http::response(['access_token' => 'tok']),
+            'provetcloud.com/5200/api/0.1/client/*' => Http::response(['count' => 7, 'id' => 9, 'results' => [['id' => 9]]]),
+        ]);
+
+        $client = $this->client();
+
+        $this->assertSame(7, $client->count(ClientPath::all()));
+        $this->assertSame(9, $client->getUrl('https://provetcloud.com/5200/api/0.1/client/9/')->id);
+    }
 }
