@@ -32,6 +32,13 @@ final class Connection
 
     private ?string $logChannel;
 
+    /**
+     * Guzzle middleware applied to every API request (not the token request).
+     *
+     * @var list<callable>
+     */
+    private array $middleware = [];
+
     public function __construct(
         private readonly ConnectionConfig $config,
     ) {
@@ -73,6 +80,21 @@ final class Connection
     {
         $clone = clone $this;
         $clone->logChannel = $channel;
+
+        return $clone;
+    }
+
+    /**
+     * A copy of this connection that runs the given Guzzle middleware on every
+     * API request (GET, POST, PUT, PATCH, DELETE and pagination pages), but not
+     * on the OAuth token request. Exceptions thrown by the middleware (e.g. an
+     * external rate limiter reacting to a 429) are rethrown as-is, without
+     * retries or sleeping.
+     */
+    public function withMiddleware(callable $middleware): self
+    {
+        $clone = clone $this;
+        $clone->middleware[] = $middleware;
 
         return $clone;
     }
@@ -218,9 +240,14 @@ final class Connection
 
         for ($attempt = 1; $attempt <= $this->config->retries; $attempt++) {
             try {
-                $response = Http::withToken($this->token())
-                    ->timeout($this->config->timeout)
-                    ->send($method, $url, $options);
+                $request = Http::withToken($this->token())
+                    ->timeout($this->config->timeout);
+
+                foreach ($this->middleware as $middleware) {
+                    $request = $request->withMiddleware($middleware);
+                }
+
+                $response = $request->send($method, $url, $options);
             } catch (HttpConnectionException $exception) {
                 $this->logRetry($method, $url, $attempt, $exception->getMessage());
                 $this->sleep();

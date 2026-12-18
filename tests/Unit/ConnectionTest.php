@@ -4,6 +4,7 @@ namespace Tests\Unit;
 
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Sleep;
 use Mockery;
 use Mupy\ProvetApi\Connection;
 use Mupy\ProvetApi\ConnectionConfig;
@@ -13,6 +14,9 @@ use Mupy\ProvetApi\Paths\Client;
 use Mupy\ProvetApi\Paths\Invoice;
 use Mupy\ProvetApi\Paths\Query;
 use Orchestra\Testbench\TestCase;
+use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
+use RuntimeException;
 
 class ConnectionTest extends TestCase
 {
@@ -253,5 +257,148 @@ class ConnectionTest extends TestCase
         }
 
         $logger->shouldHaveReceived('log')->with('info', Mockery::any(), Mockery::any())->once();
+    }
+
+    /**
+     * A Guzzle middleware that records the URL of every request it sees.
+     *
+     * @param  list<string>  $seen
+     */
+    private function recordingMiddleware(array &$seen): callable
+    {
+        return function (callable $handler) use (&$seen): callable {
+            return function (RequestInterface $request, array $options) use ($handler, &$seen) {
+                $seen[] = (string) $request->getUri();
+
+                return $handler($request, $options);
+            };
+        };
+    }
+
+    public function test_with_middleware_runs_on_every_api_request_but_not_on_the_token_request(): void
+    {
+        Http::fake([
+            'provetcloud.com/test/oauth2/token/' => Http::response(['access_token' => 'tok-123']),
+            'provetcloud.com/test/api/0.1/client/42/' => Http::response(['id' => 42]),
+            'provetcloud.com/test/api/0.1/client/' => Http::response(['id' => 43]),
+            'provetcloud.com/test/api/0.1/invoice/?page=2' => Http::response([
+                'count' => 2, 'next' => null, 'results' => [['id' => 2]],
+            ]),
+            'provetcloud.com/test/api/0.1/invoice/*' => Http::response([
+                'count' => 2, 'next' => 'https://provetcloud.com/test/api/0.1/invoice/?page=2', 'results' => [['id' => 1]],
+            ]),
+        ]);
+
+        $seen = [];
+        $connection = $this->connection()->withMiddleware($this->recordingMiddleware($seen));
+
+        $connection->get(Client::get(42));
+        $connection->getUrl('https://provetcloud.com/test/api/0.1/client/42/');
+        $connection->count(Invoice::all());
+        $connection->post(Client::create(), ['firstname' => 'Ada']);
+        $connection->put(Client::update(42), ['firstname' => 'Ada']);
+        $connection->patch(Client::update(42), ['firstname' => 'Ada']);
+        $connection->delete(Client::delete(42));
+        $ids = [];
+        foreach ($connection->paginate(Invoice::all()) as $invoice) {
+            $ids[] = $invoice->id;
+        }
+
+        $this->assertSame([1, 2], $ids);
+        $this->assertCount(9, $seen); // 7 calls + 2 pagination pages
+        $this->assertEmpty(array_filter($seen, fn (string $url) => str_contains($url, 'oauth2/token')));
+        Http::assertSentCount(10); // + the token request, which skipped the middleware
+    }
+
+    public function test_an_exception_thrown_by_the_middleware_on_429_escapes_without_retrying_or_sleeping(): void
+    {
+        Sleep::fake();
+
+        Http::fake([
+            'provetcloud.com/test/oauth2/token/' => Http::response(['access_token' => 'tok-123']),
+            'provetcloud.com/test/api/0.1/client/42/' => Http::response(['detail' => 'Too Many Requests'], 429, ['Retry-After' => '30']),
+        ]);
+
+        $calls = 0;
+        $throttle = function (callable $handler) use (&$calls): callable {
+            return function (RequestInterface $request, array $options) use ($handler, &$calls) {
+                $calls++;
+
+                return $handler($request, $options)->then(function (ResponseInterface $response) {
+                    if ($response->getStatusCode() === 429) {
+                        throw new RuntimeException('throttled for '.$response->getHeaderLine('Retry-After'));
+                    }
+
+                    return $response;
+                });
+            };
+        };
+
+        try {
+            $this->connection(['retries' => 3])->withMiddleware($throttle)->get(Client::get(42));
+            $this->fail('Expected the middleware exception.');
+        } catch (RuntimeException $exception) {
+            $this->assertNotInstanceOf(ProvetRequestException::class, $exception);
+            $this->assertSame('throttled for 30', $exception->getMessage());
+        }
+
+        $this->assertSame(1, $calls);
+        Sleep::assertNeverSlept();
+    }
+
+    public function test_with_middleware_does_not_change_the_original_connection(): void
+    {
+        Http::fake([
+            'provetcloud.com/test/oauth2/token/' => Http::response(['access_token' => 'tok-123']),
+            'provetcloud.com/test/api/0.1/client/42/' => Http::response(['id' => 42]),
+        ]);
+
+        $seen = [];
+        $original = $this->connection();
+        $withMiddleware = $original->withMiddleware($this->recordingMiddleware($seen));
+
+        $original->get(Client::get(42));
+        $this->assertCount(0, $seen);
+
+        $withMiddleware->get(Client::get(42));
+        $this->assertCount(1, $seen);
+        $this->assertNotSame($original, $withMiddleware);
+    }
+
+    public function test_without_middleware_a_429_still_sleeps_for_retry_after_and_retries(): void
+    {
+        Sleep::fake();
+
+        Http::fake([
+            'provetcloud.com/test/oauth2/token/' => Http::response(['access_token' => 'tok-123']),
+        ]);
+
+        Http::fakeSequence('provetcloud.com/test/api/0.1/client/42/')
+            ->push(['detail' => 'Too Many Requests'], 429, ['Retry-After' => '7'])
+            ->push(['id' => 42]);
+
+        $this->assertSame(42, $this->connection()->get(Client::get(42))->id);
+
+        Sleep::assertSlept(fn ($duration) => (int) $duration->totalSeconds === 7);
+    }
+
+    public function test_request_exception_exposes_response_headers_and_retry_after(): void
+    {
+        Sleep::fake();
+
+        Http::fake([
+            'provetcloud.com/test/oauth2/token/' => Http::response(['access_token' => 'tok-123']),
+            'provetcloud.com/test/api/0.1/client/42/' => Http::response(['detail' => 'Too Many Requests'], 429, ['Retry-After' => '12']),
+        ]);
+
+        try {
+            $this->connection(['retries' => 1])->get(Client::get(42));
+            $this->fail('Expected a ProvetRequestException.');
+        } catch (ProvetRequestException $exception) {
+            $this->assertSame(429, $exception->status);
+            $this->assertSame('12', $exception->header('retry-after'));
+            $this->assertSame(12, $exception->retryAfter());
+            $this->assertArrayHasKey('Retry-After', $exception->headers);
+        }
     }
 }

@@ -14,7 +14,7 @@ A Laravel package for communicating with the [Provet Cloud API](https://develope
 - Multiple named connections (multi-tenant / multi-organization support)
 - Typed, capability-safe resource path builders (`Client::all()`, `Patient::get(42)`, ...)
 - Fluent filter/pagination query builder
-- Automatic retries with 401/429 handling
+- Automatic retries with 401/429 handling, or your own HTTP middleware for external rate limiting
 - Lazy, memory-safe pagination for large datasets
 - Laravel Facade
 
@@ -175,4 +175,46 @@ Set `log_channel` on a connection (or `PROVET_LOG_CHANNEL`) to log retries (warn
 
 ```php
 Provet::connection('5200')->logTo('provet-sync')->get(Client::get(42));
+```
+
+### HTTP middleware (external rate limiting)
+
+`withMiddleware()` returns a copy of the connection that runs a [Guzzle middleware](https://docs.guzzlephp.org/en/stable/handlers-and-middleware.html) on every API request: `get`, `getUrl`, `count`, `post`, `put`, `patch`, `delete` and every `paginate()` page. The OAuth token request is left out. Call it several times to stack middleware.
+
+Use it to control rate limiting yourself, e.g. in a queued job: throw from the middleware on a 429 and the exception leaves the connection as-is. It is not retried, not wrapped and does not sleep, so the job can release itself back onto the queue instead of blocking a worker:
+
+```php
+use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
+
+$throttle = fn (callable $handler) => function (RequestInterface $request, array $options) use ($handler) {
+    return $handler($request, $options)->then(function (ResponseInterface $response) {
+        if ($response->getStatusCode() === 429) {
+            throw new ApiThrottledException((int) $response->getHeaderLine('Retry-After'));
+        }
+
+        return $response;
+    });
+};
+
+try {
+    Provet::connection('5200')->withoutCache()->withMiddleware($throttle)->get(Invoice::all());
+} catch (ApiThrottledException $exception) {
+    $this->release($exception->retryAfter); // inside a queued job
+}
+```
+
+Without middleware nothing changes: a 429 still waits for `Retry-After` and retries in-process, up to `retries` times.
+
+When retries run out, `ProvetRequestException` carries the response headers, so the wait is still available without middleware:
+
+```php
+try {
+    Provet::get(Client::get(42));
+} catch (ProvetRequestException $exception) {
+    $exception->status;                // 429
+    $exception->header('Retry-After'); // '30' (case-insensitive lookup)
+    $exception->retryAfter();          // 30, or null when absent / not numeric
+    $exception->headers;               // all response headers
+}
 ```
